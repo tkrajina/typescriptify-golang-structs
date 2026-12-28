@@ -486,7 +486,8 @@ func TestArrayOfArrays(t *testing.T) {
 		Key string `json:"key"`
 	}
 	type Keyboard struct {
-		Keys [][]Key `json:"keys"`
+		Keys     [][]Key  `json:"keys"`
+		Pointers [][]*Key `json:"pointers"`
 	}
 
 	converter := New()
@@ -504,10 +505,12 @@ func TestArrayOfArrays(t *testing.T) {
 }
 export class Keyboard {
     keys: Key[][];
+    pointers: Key[][];
 
     constructor(source: any = {}) {
         if ('string' === typeof source) source = JSON.parse(source);
         this.keys = this.convertValues(source["keys"], Key);
+        this.pointers = this.convertValues(source["pointers"], Key);
     }
 
 	` + tsConvertValuesFunc + `

@@ -687,14 +687,12 @@ func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode m
 
 			builder.AddMapField(jsonFieldName, field)
 		} else if field.Type.Kind() == reflect.Slice || field.Type.Kind() == reflect.Array { // Slice:
-			if field.Type.Elem().Kind() == reflect.Ptr { //extract ptr type
-				field.Type = field.Type.Elem()
-			}
-
 			arrayDepth := 1
-			for field.Type.Elem().Kind() == reflect.Slice { // Slice of slices:
+			for field.Type.Elem().Kind() == reflect.Slice || field.Type.Elem().Kind() == reflect.Ptr {
 				field.Type = field.Type.Elem()
-				arrayDepth++
+				if field.Type.Kind() == reflect.Slice {
+					arrayDepth++
+				}
 			}
 
 			if field.Type.Elem().Kind() == reflect.Struct { // Slice of structs:
