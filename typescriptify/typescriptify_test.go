@@ -530,6 +530,81 @@ func TestInlineStructsInEmbeddedFields(t *testing.T) {
 	})
 }
 
+func TestInlineStructContainerReferences(t *testing.T) {
+	t.Parallel()
+	type Item = struct{ ID int }
+	type DirectFirst struct {
+		One   Item
+		Many  []Item
+		ByKey map[string]Item
+	}
+	type SliceFirst struct {
+		Many  []*Item
+		ByKey map[string]Item
+		One   Item
+	}
+	type MapFirst struct {
+		ByKey map[string]Item
+		Many  [1]Item
+		One   Item
+	}
+
+	for _, tc := range []struct {
+		model      interface{}
+		firstField string
+	}{
+		{DirectFirst{}, "One"},
+		{SliceFirst{}, "Many"},
+		{MapFirst{}, "ByKey"},
+	} {
+		name := reflect.TypeOf(tc.model).Name()
+		t.Run(name, func(t *testing.T) {
+			for _, inter := range []bool{false, true} {
+				converter := New().Add(tc.model).WithInterface(inter)
+				if inter {
+					converter.WithPrefix("API_").WithSuffix("_DTO")
+				}
+				code, err := converter.Convert(nil)
+				if !assert.NoError(t, err) {
+					return
+				}
+				model := converter.Prefix + name + converter.Suffix
+				item := converter.Prefix + name + "$" + tc.firstField + converter.Suffix
+				assert.Contains(t, code, "One: "+item+";")
+				assert.Contains(t, code, "Many: "+item+"[];")
+				assert.Contains(t, code, "ByKey: {[key: string]: "+item+"};")
+				const data = `{One: {ID: 1}, Many: [{ID: 2}], ByKey: {x: {ID: 3}}}`
+				if inter {
+					testTypescriptExpression(t, true, code+"\nconst row: "+model+" = "+data, []string{
+						`row.Many[0].ID === 2 && row.ByKey.x.ID === 3`,
+					})
+				} else {
+					testTypescriptExpression(t, true, code+"\nconst row = new "+model+"("+data+")", []string{
+						"row.One instanceof " + item,
+						"row.Many[0] instanceof " + item,
+						"row.ByKey.x instanceof " + item,
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestInlineStructPointerMap(t *testing.T) {
+	t.Parallel()
+	type Group struct {
+		Items map[string]*struct{ ID int }
+	}
+	code, err := New().Add(Group{}).Convert(nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Contains(t, code, "Items: {[key: string]: Group$Items};")
+	testTypescriptExpression(t, true, code, []string{
+		`new Group({Items: {a: null}}).Items.a === null`,
+	})
+}
+
 func TestRecursive(t *testing.T) {
 	t.Parallel()
 	type Test struct {
