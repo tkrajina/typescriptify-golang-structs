@@ -456,6 +456,80 @@ func TestDateWithoutTags(t *testing.T) {
 	}
 }
 
+func TestInlineStructField(t *testing.T) {
+	t.Parallel()
+	type DashboardMetrics struct {
+		BusinessDailyTotal struct {
+			Monday float64 `json:"monday"`
+		} `json:"business_daily_total"`
+		BusinessWeeklyTotal float64 `json:"business_weekly_total"`
+	}
+
+	code, err := New().Add(DashboardMetrics{}).Convert(nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Contains(t, code, "export class DashboardMetrics$BusinessDailyTotal {")
+	assert.Contains(t, code, "business_daily_total: DashboardMetrics$BusinessDailyTotal;")
+	testTypescriptExpression(t, true, code, []string{
+		`new DashboardMetrics({business_daily_total: {monday: 4}}).business_daily_total instanceof DashboardMetrics$BusinessDailyTotal`,
+		`new DashboardMetrics({business_daily_total: {monday: 4}}).business_daily_total.monday === 4`,
+	})
+}
+
+func TestInlineStructNames(t *testing.T) {
+	t.Parallel()
+	type Detail = struct {
+		Value struct{ Amount int }
+	}
+	type ReportDetail struct{ Label string }
+	type Report struct {
+		Detail Detail  `json:"data"`
+		Copy   *Detail `json:"copy"`
+		Named  ReportDetail
+	}
+
+	converter := New().WithInterface(true).WithPrefix("API_").WithSuffix("_DTO").Add(Report{})
+	want := `export interface API_ReportDetail_DTO {
+		Label: string;
+	}
+	export interface API_Report$Detail$Value_DTO {
+		Amount: number;
+	}
+	export interface API_Report$Detail_DTO {
+		Value: API_Report$Detail$Value_DTO;
+	}
+	export interface API_Report_DTO {
+		data: API_Report$Detail_DTO;
+		copy?: API_Report$Detail_DTO;
+		Named: API_ReportDetail_DTO;
+	}`
+	testConverter(t, converter, true, want, nil)
+}
+
+func TestInlineStructsInEmbeddedFields(t *testing.T) {
+	t.Parallel()
+	type Left struct {
+		Value struct{ Text string } `json:"left"`
+	}
+	type Right struct {
+		Value struct{ Count int } `json:"right"`
+	}
+	type Pair struct {
+		Left
+		Right
+	}
+
+	code, err := New().Add(Pair{}).Convert(nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	testTypescriptExpression(t, true, code, []string{
+		`new Pair({left: {Text: "a"}}).left instanceof Pair$Value`,
+		`new Pair({right: {Count: 2}}).right instanceof Pair$Value$2`,
+	})
+}
+
 func TestRecursive(t *testing.T) {
 	t.Parallel()
 	type Test struct {

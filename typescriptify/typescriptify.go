@@ -101,7 +101,7 @@ type TypeScriptify struct {
 	fieldTypeOptions map[reflect.Type]TypeOptions
 
 	// throwaway, used when converting
-	alreadyConverted map[reflect.Type]bool
+	convertedNames map[reflect.Type]string
 }
 
 func New() *TypeScriptify {
@@ -343,7 +343,7 @@ func (t *TypeScriptify) Convert(customCode map[string]string) (string, error) {
 		fmt.Fprintln(os.Stderr, "FromMethod METHOD IS DEPRECATED AND WILL BE REMOVED!!!!!!")
 	}
 
-	t.alreadyConverted = make(map[reflect.Type]bool)
+	t.convertedNames = make(map[reflect.Type]string)
 	depth := 0
 
 	result := ""
@@ -493,10 +493,10 @@ type TSNamer interface {
 
 func (t *TypeScriptify) convertEnum(depth int, typeOf reflect.Type, elements []enumElement) (string, error) {
 	t.logf(depth, "Converting enum %s", typeOf.String())
-	if _, found := t.alreadyConverted[typeOf]; found { // Already converted
+	if _, found := t.convertedNames[typeOf]; found { // Already converted
 		return "", nil
 	}
-	t.alreadyConverted[typeOf] = true
+	t.convertedNames[typeOf] = typeOf.Name()
 
 	entityName := t.Prefix + typeOf.Name() + t.Suffix
 	result := "enum " + entityName + " {\n"
@@ -589,14 +589,18 @@ func (t *TypeScriptify) getJSONFieldName(field reflect.StructField, isPtr bool) 
 }
 
 func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode map[string]string) (string, error) {
-	if _, found := t.alreadyConverted[typeOf]; found { // Already converted
+	return t.convertTypeAs(depth, typeOf, typeOf.Name(), customCode)
+}
+
+func (t *TypeScriptify) convertTypeAs(depth int, typeOf reflect.Type, name string, customCode map[string]string) (string, error) {
+	if _, found := t.convertedNames[typeOf]; found {
 		return "", nil
 	}
 	t.logf(depth, "Converting type %s", typeOf.String())
 
-	t.alreadyConverted[typeOf] = true
+	t.convertedNames[typeOf] = name
 
-	entityName := t.Prefix + typeOf.Name() + t.Suffix
+	entityName := t.Prefix + name + t.Suffix
 	result := ""
 	if t.CreateInterface {
 		result += fmt.Sprintf("interface %s {\n", entityName)
@@ -614,6 +618,7 @@ func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode m
 	}
 
 	fields := deepFields(typeOf)
+	inlineFields := make(map[string]int)
 	for _, field := range fields {
 		isPtr := field.Type.Kind() == reflect.Ptr
 		if isPtr {
@@ -640,14 +645,24 @@ func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode m
 			err = builder.AddSimpleField(jsonFieldName, field, fldOpts)
 		} else if field.Type.Kind() == reflect.Struct { // Struct:
 			t.logf(depth, "- struct %s.%s (%s)", typeOf.Name(), field.Name, field.Type.String())
-			typeScriptChunk, err := t.convertType(depth+1, field.Type, customCode)
+			fieldType := field.Type.Name()
+			if fieldType == "" {
+				// '$' separates the field path without colliding with named Go types.
+				fieldType = name + "$" + field.Name
+				// Flattened embedded structs can contribute fields with the same Go name.
+				inlineFields[field.Name]++
+				if n := inlineFields[field.Name]; n > 1 {
+					fieldType += fmt.Sprintf("$%d", n)
+				}
+			}
+			typeScriptChunk, err := t.convertTypeAs(depth+1, field.Type, fieldType, customCode)
 			if err != nil {
 				return "", err
 			}
 			if typeScriptChunk != "" {
 				result = typeScriptChunk + "\n" + result
 			}
-			builder.AddStructField(jsonFieldName, field)
+			builder.AddStructField(jsonFieldName, t.convertedNames[field.Type])
 		} else if field.Type.Kind() == reflect.Map {
 			t.logf(depth, "- map field %s.%s", typeOf.Name(), field.Name)
 			// Also convert map key types if needed
@@ -834,8 +849,7 @@ func (t *typeScriptClassBuilder) AddEnumField(fieldName string, field reflect.St
 	t.addInitializerFieldLine(strippedFieldName, fmt.Sprintf("source[\"%s\"]", strippedFieldName))
 }
 
-func (t *typeScriptClassBuilder) AddStructField(fieldName string, field reflect.StructField) {
-	fieldType := field.Type.Name()
+func (t *typeScriptClassBuilder) AddStructField(fieldName, fieldType string) {
 	strippedFieldName := strings.ReplaceAll(fieldName, "?", "")
 	t.addField(fieldName, t.prefix+fieldType+t.suffix)
 	t.addInitializerFieldLine(strippedFieldName, fmt.Sprintf("this.convertValues(source[\"%s\"], %s)", strippedFieldName, t.prefix+fieldType+t.suffix))
