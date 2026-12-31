@@ -456,6 +456,155 @@ func TestDateWithoutTags(t *testing.T) {
 	}
 }
 
+func TestInlineStructField(t *testing.T) {
+	t.Parallel()
+	type DashboardMetrics struct {
+		BusinessDailyTotal struct {
+			Monday float64 `json:"monday"`
+		} `json:"business_daily_total"`
+		BusinessWeeklyTotal float64 `json:"business_weekly_total"`
+	}
+
+	code, err := New().Add(DashboardMetrics{}).Convert(nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Contains(t, code, "export class DashboardMetrics$BusinessDailyTotal {")
+	assert.Contains(t, code, "business_daily_total: DashboardMetrics$BusinessDailyTotal;")
+	testTypescriptExpression(t, true, code, []string{
+		`new DashboardMetrics({business_daily_total: {monday: 4}}).business_daily_total instanceof DashboardMetrics$BusinessDailyTotal`,
+		`new DashboardMetrics({business_daily_total: {monday: 4}}).business_daily_total.monday === 4`,
+	})
+}
+
+func TestInlineStructNames(t *testing.T) {
+	t.Parallel()
+	type Detail = struct {
+		Value struct{ Amount int }
+	}
+	type ReportDetail struct{ Label string }
+	type Report struct {
+		Detail Detail  `json:"data"`
+		Copy   *Detail `json:"copy"`
+		Named  ReportDetail
+	}
+
+	converter := New().WithInterface(true).WithPrefix("API_").WithSuffix("_DTO").Add(Report{})
+	want := `export interface API_ReportDetail_DTO {
+		Label: string;
+	}
+	export interface API_Report$Detail$Value_DTO {
+		Amount: number;
+	}
+	export interface API_Report$Detail_DTO {
+		Value: API_Report$Detail$Value_DTO;
+	}
+	export interface API_Report_DTO {
+		data: API_Report$Detail_DTO;
+		copy?: API_Report$Detail_DTO;
+		Named: API_ReportDetail_DTO;
+	}`
+	testConverter(t, converter, true, want, nil)
+}
+
+func TestInlineStructsInEmbeddedFields(t *testing.T) {
+	t.Parallel()
+	type Left struct {
+		Value struct{ Text string } `json:"left"`
+	}
+	type Right struct {
+		Value struct{ Count int } `json:"right"`
+	}
+	type Pair struct {
+		Left
+		Right
+	}
+
+	code, err := New().Add(Pair{}).Convert(nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	testTypescriptExpression(t, true, code, []string{
+		`new Pair({left: {Text: "a"}}).left instanceof Pair$Value`,
+		`new Pair({right: {Count: 2}}).right instanceof Pair$Value$2`,
+	})
+}
+
+func TestInlineStructContainerReferences(t *testing.T) {
+	t.Parallel()
+	type Item = struct{ ID int }
+	type DirectFirst struct {
+		One   Item
+		Many  []Item
+		ByKey map[string]Item
+	}
+	type SliceFirst struct {
+		Many  []*Item
+		ByKey map[string]Item
+		One   Item
+	}
+	type MapFirst struct {
+		ByKey map[string]Item
+		Many  [1]Item
+		One   Item
+	}
+
+	for _, tc := range []struct {
+		model      interface{}
+		firstField string
+	}{
+		{DirectFirst{}, "One"},
+		{SliceFirst{}, "Many"},
+		{MapFirst{}, "ByKey"},
+	} {
+		name := reflect.TypeOf(tc.model).Name()
+		t.Run(name, func(t *testing.T) {
+			for _, inter := range []bool{false, true} {
+				converter := New().Add(tc.model).WithInterface(inter)
+				if inter {
+					converter.WithPrefix("API_").WithSuffix("_DTO")
+				}
+				code, err := converter.Convert(nil)
+				if !assert.NoError(t, err) {
+					return
+				}
+				model := converter.Prefix + name + converter.Suffix
+				item := converter.Prefix + name + "$" + tc.firstField + converter.Suffix
+				assert.Contains(t, code, "One: "+item+";")
+				assert.Contains(t, code, "Many: "+item+"[];")
+				assert.Contains(t, code, "ByKey: {[key: string]: "+item+"};")
+				const data = `{One: {ID: 1}, Many: [{ID: 2}], ByKey: {x: {ID: 3}}}`
+				if inter {
+					testTypescriptExpression(t, true, code+"\nconst row: "+model+" = "+data, []string{
+						`row.Many[0].ID === 2 && row.ByKey.x.ID === 3`,
+					})
+				} else {
+					testTypescriptExpression(t, true, code+"\nconst row = new "+model+"("+data+")", []string{
+						"row.One instanceof " + item,
+						"row.Many[0] instanceof " + item,
+						"row.ByKey.x instanceof " + item,
+					})
+				}
+			}
+		})
+	}
+}
+
+func TestInlineStructPointerMap(t *testing.T) {
+	t.Parallel()
+	type Group struct {
+		Items map[string]*struct{ ID int }
+	}
+	code, err := New().Add(Group{}).Convert(nil)
+	if !assert.NoError(t, err) {
+		return
+	}
+	assert.Contains(t, code, "Items: {[key: string]: Group$Items};")
+	testTypescriptExpression(t, true, code, []string{
+		`new Group({Items: {a: null}}).Items.a === null`,
+	})
+}
+
 func TestRecursive(t *testing.T) {
 	t.Parallel()
 	type Test struct {

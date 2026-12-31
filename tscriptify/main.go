@@ -158,6 +158,8 @@ func (v *AVisitor) Visit(node ast.Node) ast.Visitor {
 				v.structs = append(v.structs, v.structNameCandidate)
 				v.structNameCandidate = ""
 			}
+			// Inline field types aren't separate declarations in the package.
+			return nil
 		default:
 			v.structNameCandidate = ""
 		}

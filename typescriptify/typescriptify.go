@@ -101,7 +101,7 @@ type TypeScriptify struct {
 	fieldTypeOptions map[reflect.Type]TypeOptions
 
 	// throwaway, used when converting
-	alreadyConverted map[reflect.Type]bool
+	convertedNames map[reflect.Type]string
 }
 
 func New() *TypeScriptify {
@@ -257,7 +257,7 @@ func (t *TypeScriptify) AddType(typeOf reflect.Type) *TypeScriptify {
 	return t
 }
 
-func (t *typeScriptClassBuilder) AddMapField(fieldName string, field reflect.StructField) {
+func (t *typeScriptClassBuilder) AddMapField(fieldName string, field reflect.StructField, structName string) {
 	keyType := field.Type.Key()
 	valueType := field.Type.Elem()
 	valueTypeName := valueType.Name()
@@ -269,6 +269,9 @@ func (t *typeScriptClassBuilder) AddMapField(fieldName string, field reflect.Str
 	}
 	if valueType.Kind() == reflect.Ptr {
 		valueTypeName = valueType.Elem().Name()
+		if valueTypeName == "" && valueType.Elem().Kind() == reflect.Struct {
+			valueTypeName = structName
+		}
 	}
 	strippedFieldName := strings.ReplaceAll(fieldName, "?", "")
 
@@ -280,8 +283,13 @@ func (t *typeScriptClassBuilder) AddMapField(fieldName string, field reflect.Str
 	// }
 
 	if valueType.Kind() == reflect.Struct {
-		t.fields = append(t.fields, fmt.Sprintf("%s%s: {[key: %s]: %s};", t.indent, fieldName, keyTypeStr, t.prefix+valueTypeName))
-		t.constructorBody = append(t.constructorBody, fmt.Sprintf("%s%sthis.%s = this.convertValues(source[\"%s\"], %s, true);", t.indent, t.indent, strippedFieldName, strippedFieldName, t.prefix+valueTypeName+t.suffix))
+		fieldType := structName
+		if valueTypeName != "" {
+			// Preserve the existing spelling for named map values.
+			fieldType = t.prefix + valueTypeName
+		}
+		t.addField(fieldName, fmt.Sprintf("{[key: %s]: %s}", keyTypeStr, fieldType))
+		t.addInitializerFieldLine(strippedFieldName, fmt.Sprintf("this.convertValues(source[\"%s\"], %s, true)", strippedFieldName, structName))
 	} else {
 		t.fields = append(t.fields, fmt.Sprintf("%s%s: {[key: %s]: %s};", t.indent, fieldName, keyTypeStr, valueTypeName))
 		t.constructorBody = append(t.constructorBody, fmt.Sprintf("%s%sthis.%s = source[\"%s\"];", t.indent, t.indent, strippedFieldName, strippedFieldName))
@@ -343,7 +351,7 @@ func (t *TypeScriptify) Convert(customCode map[string]string) (string, error) {
 		fmt.Fprintln(os.Stderr, "FromMethod METHOD IS DEPRECATED AND WILL BE REMOVED!!!!!!")
 	}
 
-	t.alreadyConverted = make(map[reflect.Type]bool)
+	t.convertedNames = make(map[reflect.Type]string)
 	depth := 0
 
 	result := ""
@@ -493,12 +501,11 @@ type TSNamer interface {
 
 func (t *TypeScriptify) convertEnum(depth int, typeOf reflect.Type, elements []enumElement) (string, error) {
 	t.logf(depth, "Converting enum %s", typeOf.String())
-	if _, found := t.alreadyConverted[typeOf]; found { // Already converted
+	if _, found := t.convertedNames[typeOf]; found { // Already converted
 		return "", nil
 	}
-	t.alreadyConverted[typeOf] = true
-
 	entityName := t.Prefix + typeOf.Name() + t.Suffix
+	t.convertedNames[typeOf] = entityName
 	result := "enum " + entityName + " {\n"
 
 	for _, val := range elements {
@@ -589,14 +596,17 @@ func (t *TypeScriptify) getJSONFieldName(field reflect.StructField, isPtr bool) 
 }
 
 func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode map[string]string) (string, error) {
-	if _, found := t.alreadyConverted[typeOf]; found { // Already converted
+	return t.convertTypeAs(depth, typeOf, typeOf.Name(), customCode)
+}
+
+func (t *TypeScriptify) convertTypeAs(depth int, typeOf reflect.Type, name string, customCode map[string]string) (string, error) {
+	if _, found := t.convertedNames[typeOf]; found {
 		return "", nil
 	}
 	t.logf(depth, "Converting type %s", typeOf.String())
 
-	t.alreadyConverted[typeOf] = true
-
-	entityName := t.Prefix + typeOf.Name() + t.Suffix
+	entityName := t.Prefix + name + t.Suffix
+	t.convertedNames[typeOf] = entityName
 	result := ""
 	if t.CreateInterface {
 		result += fmt.Sprintf("interface %s {\n", entityName)
@@ -613,8 +623,30 @@ func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode m
 		suffix: t.Suffix,
 	}
 
-	fields := deepFields(typeOf)
-	for _, field := range fields {
+	inlineFields := make(map[string]int)
+	convertFieldType := func(fieldName string, typ reflect.Type) (string, error) {
+		if existing, ok := t.convertedNames[typ]; ok {
+			return existing, nil
+		}
+		childName := typ.Name()
+		if childName == "" && typ.Kind() == reflect.Struct {
+			// '$' separates the field path without colliding with named Go types.
+			childName = name + "$" + fieldName
+			// Flattened embedded structs can contribute fields with the same Go name.
+			inlineFields[fieldName]++
+			if n := inlineFields[fieldName]; n > 1 {
+				childName += fmt.Sprintf("$%d", n)
+			}
+		}
+		chunk, err := t.convertTypeAs(depth+1, typ, childName, customCode)
+		if err != nil {
+			return "", err
+		}
+		result = chunk + "\n" + result
+		return t.convertedNames[typ], nil
+	}
+
+	for _, field := range deepFields(typeOf) {
 		isPtr := field.Type.Kind() == reflect.Ptr
 		if isPtr {
 			field.Type = field.Type.Elem()
@@ -640,14 +672,11 @@ func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode m
 			err = builder.AddSimpleField(jsonFieldName, field, fldOpts)
 		} else if field.Type.Kind() == reflect.Struct { // Struct:
 			t.logf(depth, "- struct %s.%s (%s)", typeOf.Name(), field.Name, field.Type.String())
-			typeScriptChunk, err := t.convertType(depth+1, field.Type, customCode)
+			fieldType, err := convertFieldType(field.Name, field.Type)
 			if err != nil {
 				return "", err
 			}
-			if typeScriptChunk != "" {
-				result = typeScriptChunk + "\n" + result
-			}
-			builder.AddStructField(jsonFieldName, field)
+			builder.AddStructField(jsonFieldName, fieldType, 0)
 		} else if field.Type.Kind() == reflect.Map {
 			t.logf(depth, "- map field %s.%s", typeOf.Name(), field.Name)
 			// Also convert map key types if needed
@@ -675,17 +704,15 @@ func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode m
 			case reflect.Ptr:
 				valueTypeToConvert = field.Type.Elem().Elem()
 			}
+			var valueName string
 			if valueTypeToConvert != nil {
-				typeScriptChunk, err := t.convertType(depth+1, valueTypeToConvert, customCode)
+				valueName, err = convertFieldType(field.Name, valueTypeToConvert)
 				if err != nil {
 					return "", err
 				}
-				if typeScriptChunk != "" {
-					result = typeScriptChunk + "\n" + result
-				}
 			}
 
-			builder.AddMapField(jsonFieldName, field)
+			builder.AddMapField(jsonFieldName, field, valueName)
 		} else if field.Type.Kind() == reflect.Slice || field.Type.Kind() == reflect.Array { // Slice:
 			if field.Type.Elem().Kind() == reflect.Ptr { //extract ptr type
 				field.Type = field.Type.Elem()
@@ -699,14 +726,11 @@ func (t *TypeScriptify) convertType(depth int, typeOf reflect.Type, customCode m
 
 			if field.Type.Elem().Kind() == reflect.Struct { // Slice of structs:
 				t.logf(depth, "- struct slice %s.%s (%s)", typeOf.Name(), field.Name, field.Type.String())
-				typeScriptChunk, err := t.convertType(depth+1, field.Type.Elem(), customCode)
+				elementType, err := convertFieldType(field.Name, field.Type.Elem())
 				if err != nil {
 					return "", err
 				}
-				if typeScriptChunk != "" {
-					result = typeScriptChunk + "\n" + result
-				}
-				builder.AddArrayOfStructsField(jsonFieldName, field, arrayDepth)
+				builder.AddStructField(jsonFieldName, elementType, arrayDepth)
 			} else { // Slice of simple fields:
 				t.logf(depth, "- slice field %s.%s", typeOf.Name(), field.Name)
 				err = builder.AddSimpleArrayField(jsonFieldName, field, arrayDepth, fldOpts)
@@ -834,18 +858,10 @@ func (t *typeScriptClassBuilder) AddEnumField(fieldName string, field reflect.St
 	t.addInitializerFieldLine(strippedFieldName, fmt.Sprintf("source[\"%s\"]", strippedFieldName))
 }
 
-func (t *typeScriptClassBuilder) AddStructField(fieldName string, field reflect.StructField) {
-	fieldType := field.Type.Name()
+func (t *typeScriptClassBuilder) AddStructField(fieldName, fieldType string, arrayDepth int) {
 	strippedFieldName := strings.ReplaceAll(fieldName, "?", "")
-	t.addField(fieldName, t.prefix+fieldType+t.suffix)
-	t.addInitializerFieldLine(strippedFieldName, fmt.Sprintf("this.convertValues(source[\"%s\"], %s)", strippedFieldName, t.prefix+fieldType+t.suffix))
-}
-
-func (t *typeScriptClassBuilder) AddArrayOfStructsField(fieldName string, field reflect.StructField, arrayDepth int) {
-	fieldType := field.Type.Elem().Name()
-	strippedFieldName := strings.ReplaceAll(fieldName, "?", "")
-	t.addField(fieldName, fmt.Sprint(t.prefix+fieldType+t.suffix, strings.Repeat("[]", arrayDepth)))
-	t.addInitializerFieldLine(strippedFieldName, fmt.Sprintf("this.convertValues(source[\"%s\"], %s)", strippedFieldName, t.prefix+fieldType+t.suffix))
+	t.addField(fieldName, fieldType+strings.Repeat("[]", arrayDepth))
+	t.addInitializerFieldLine(strippedFieldName, fmt.Sprintf("this.convertValues(source[\"%s\"], %s)", strippedFieldName, fieldType))
 }
 
 func (t *typeScriptClassBuilder) addInitializerFieldLine(fld, initializer string) {
